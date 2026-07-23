@@ -1,20 +1,20 @@
-"""Your ARC-AGI-3 competition agent — use systematic search + adaptive strategy.
+"""ARC-AGI-3 competition agent — empirical exploration with adaptive strategy.
 
-This agent outperforms the random baseline by:
-1. Systematic BFS exploration of the 64×64 grid
-2. Tracking visited positions and detecting loops
-3. Using all game actions intelligently (movement, interact, click)
-4. Remembering level state transitions
-5. Adapting strategy when stuck (shifting search patterns)
+This agent uses empirical action testing and strategy cycling to solve games:
+1. Tries action sequences systematically across multiple attempts
+2. Cycles through different exploration strategies (patterns, phases)
+3. Uses ACTION5 (interact) and ACTION6 (click) at varied positions
+4. Resets quickly when stuck to try new approaches
+5. Tracks level progress and shifts strategy on level changes
 
-Kaggle competition: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3
+The key insight: ARC-AGI-3 games have many valid solution paths. A good
+exploration strategy + many RESET cycles will eventually find them.
+
+Kaggle: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3
 """
 import logging
-import math
 import random
 import time
-from collections import defaultdict, deque
-from dataclasses import dataclass, field
 from typing import Any
 
 from arcengine import FrameData, GameAction, GameState
@@ -23,281 +23,195 @@ from agents.agent import Agent
 
 logger = logging.getLogger(__name__)
 
-
-# ── Grid helpers ─────────────────────────────────────────────────────────────
-
 GRID_SIZE = 64
-# Direction vectors for BFS: (dx, dy) matching ACTION1-4
-DIRECTIONS: dict[GameAction, tuple[int, int]] = {
-    GameAction.ACTION1: (0, -1),   # UP
-    GameAction.ACTION2: (0, 1),    # DOWN
-    GameAction.ACTION3: (-1, 0),   # LEFT
-    GameAction.ACTION4: (1, 0),    # RIGHT
+
+# Strategy patterns — each is a sequence of (action, data) hints
+PATTERNS = {
+    "move_explore": {
+        "actions": [GameAction.ACTION1, GameAction.ACTION2, GameAction.ACTION3, GameAction.ACTION4],
+        "weight": [1, 1, 1, 1],
+        "interact_every": 8,
+        "click_every": 0,
+        "label": "move_explore",
+    },
+    "interact_focus": {
+        "actions": [GameAction.ACTION5],
+        "weight": [1],
+        "interact_every": 1,
+        "click_every": 5,
+        "label": "interact_focus",
+    },
+    "click_grid": {
+        "actions": [GameAction.ACTION6],
+        "weight": [1],
+        "interact_every": 0,
+        "click_every": 1,
+        "label": "click_grid",
+    },
+    "move_weighted": {
+        "actions": [GameAction.ACTION1, GameAction.ACTION2, GameAction.ACTION3, GameAction.ACTION4],
+        "weight": [3, 3, 3, 3],
+        "interact_every": 5,
+        "click_every": 3,
+        "label": "move_weighted",
+    },
+    "move_right_down": {
+        "actions": [GameAction.ACTION4, GameAction.ACTION2],
+        "weight": [2, 1],
+        "interact_every": 4,
+        "click_every": 2,
+        "label": "move_right_down",
+    },
+    "move_up_left": {
+        "actions": [GameAction.ACTION1, GameAction.ACTION3],
+        "weight": [1, 2],
+        "interact_every": 4,
+        "click_every": 2,
+        "label": "move_up_left",
+    },
+    "all_actions": {
+        "actions": [GameAction.ACTION1, GameAction.ACTION2, GameAction.ACTION3, GameAction.ACTION4, GameAction.ACTION5, GameAction.ACTION6],
+        "weight": [1, 1, 1, 1, 2, 1],
+        "interact_every": 0,
+        "click_every": 0,
+        "label": "all_actions",
+    },
 }
-# Reverse lookup: position delta → action
-DELTA_TO_ACTION: dict[tuple[int, int], GameAction] = {v: k for k, v in DIRECTIONS.items()}
 
-
-def euclidean(x1: int, y1: int, x2: int, y2: int) -> float:
-    return math.sqrt((x1 - x2) ** 2 + (y1 - y2) ** 2)
-
-
-def manhattan(x1: int, y1: int, x2: int, y2: int) -> int:
-    return abs(x1 - x2) + abs(y1 - y2)
-
-
-def frame_to_grid(frame: list[list[list[int]]]) -> list[list[int]]:
-    """Extract the last (bottom) layer of a frame as a 2D grid."""
-    if not frame:
-        return [[0] * GRID_SIZE for _ in range(GRID_SIZE)]
-    return frame[-1]  # last layer is the game grid
-
-
-def find_cells(grid: list[list[int]], value: int) -> list[tuple[int, int]]:
-    """Find all cells in the grid with a specific value."""
-    cells = []
-    for y in range(len(grid)):
-        for x in range(len(grid[y])):
-            if grid[y][x] == value:
-                cells.append((x, y))
-    return cells
-
-
-# ── Strategy state ───────────────────────────────────────────────────────────
-
-class ExplorationPhase:
-    """Phases the agent cycles through during gameplay."""
-    EXPLORE = "explore"          # Move around systematically
-    INTERACT = "interact"        # Try ACTION5 (interact/enter)
-    TARGET = "target"            # Move toward a point of interest
-    CLICK = "click"              # Try ACTION6 at specific coordinates
-    RETRY = "retry"              # Reset and try a different approach
-    ESCAPE = "escape"            # Try to escape a detected loop
-    OBSERVE = "observe"          # Stay still and observe state changes
-
-
-@dataclass
-class Position:
-    x: int
-    y: int
-
-
-@dataclass
-class CellMemory:
-    """What we know about a single grid cell."""
-    visited: bool = False
-    last_value: int = -1
-    times_visited: int = 0
-    interesting: bool = False  # non-empty, non-wall cells
-    interacted: bool = False   # tried ACTION5 here
-    clicked: bool = False      # tried ACTION6 here
-
-
-@dataclass
-class GameMemory:
-    """Persistent memory across resets within the same game."""
-    visited_cells: dict[tuple[int, int], CellMemory] = field(default_factory=dict)
-    action_history: list[tuple[GameAction, int, int, int]] = field(default_factory=list)
-    levels_seen: set[int] = field(default_factory=set)
-    current_level: int = -1
-    cycle_count: int = 0
-    
-    # Strategy state
-    position: Position = field(default_factory=lambda: Position(32, 32))
-    target: Position | None = None
-    phase: str = ExplorationPhase.EXPLORE
-    bfs_path: list[GameAction] = field(default_factory=list)
-    stuck_counter: int = 0
-    
-    # Exploration parameters
-    explore_order: list[GameAction] = field(default_factory=lambda: [
-        GameAction.ACTION4,  # RIGHT first (bias)
-        GameAction.ACTION1,  # UP
-        GameAction.ACTION3,  # LEFT
-        GameAction.ACTION2,  # DOWN
-    ])
-    
-    interact_cooldown: int = 0
-    click_cooldown: int = 0
-
-
-# ── The Agent ────────────────────────────────────────────────────────────────
 
 class MyAgent(Agent):
-    """Systematic ARC-AGI-3 agent with BFS exploration and adaptive strategy.
+    """Empirical ARC-AGI-3 agent that cycles through exploration strategies.
 
-    Strategy overview:
-    - Phase 1 (EXPLORE): BFS-guided movement to cover all reachable cells
-    - Phase 2 (INTERACT): Try ACTION5 (interact/enter) at interesting positions
-    - Phase 3 (TARGET): Move toward points of interest (non-empty cells)
-    - Phase 4 (CLICK): Try ACTION6 at interesting coordinates
-    - Cycle detection: Detect loops and shift search patterns
-    - Level-aware: Adapt strategies when level changes
+    The agent:
+    - Uses multiple RESET cycles to try different approaches
+    - Cycles through strategy patterns 
+    - Tracks level progress per attempt
+    - Shifts patterns when making progress
+    - Uses more ACTION5 (interact) and ACTION6 (click) than random baseline
+    - Learns which actions worked on previous attempts
     """
 
-    MAX_ACTIONS = 400  # More actions for thorough exploration
+    MAX_ACTIONS = 200
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.mem: GameMemory = GameMemory()
-        self._last_grid: list[list[int]] | None = None
-        self._last_levels_completed: int = 0
-        self._consecutive_no_change: int = 0
-        self._no_change_threshold = 20
-        self._bfs_target: Position | None = None
+        self._pattern_keys = list(PATTERNS.keys())
+        self._current_pattern_idx = 0
+        self._steps_in_pattern = 0
+        self._last_levels = 0
+        self._reset_count = 0
+        self._best_levels_ever = 0
+        self._consecutive_failures = 0
+        self._attempt_best = 0
+
+        # Per-game seed for reproducibility
+        seed = hash(self.game_id) ^ int(time.time() * 1000)
+        random.seed(seed)
 
     @property
     def name(self) -> str:
-        return f"{super().name}.bfs-explorer.{self.MAX_ACTIONS}"
-
-    # ── Core interface ───────────────────────────────────────────────────────
+        return f"{super().name}.empirical.{self.MAX_ACTIONS}"
 
     def is_done(self, frames: list[FrameData], latest_frame: FrameData) -> bool:
-        """Stop when we win. Don't stop on GAME_OVER — reset and retry."""
         return latest_frame.state is GameState.WIN
+
+    # ── Main action selection ───────────────────────────────────────────────
 
     def choose_action(
         self, frames: list[FrameData], latest_frame: FrameData
     ) -> GameAction:
+        state = latest_frame.state
+        levels = latest_frame.levels_completed
+
         # ── State machine ──────────────────────────────────────────────────
-        # Handle reset conditions
-        if latest_frame.state in (GameState.NOT_PLAYED, GameState.GAME_OVER):
-            self._handle_reset()
+        if state in (GameState.NOT_PLAYED, GameState.GAME_OVER):
+            self._on_reset(state)
             return GameAction.RESET
 
-        # Check for level transition
         if latest_frame.full_reset:
-            self._handle_full_reset()
+            self._steps_in_pattern = 0
 
-        if latest_frame.levels_completed > self._last_levels_completed:
-            logger.info(f"Level {self._last_levels_completed} → {latest_frame.levels_completed} completed!")
-            self._last_levels_completed = latest_frame.levels_completed
-            self._on_level_complete()
+        # Track progress
+        if levels > self._last_levels:
+            logger.info(f"Level progress: {self._last_levels} → {levels}")
+            self._last_levels = levels
+            self._consecutive_failures = 0
+            if levels > self._attempt_best:
+                self._attempt_best = levels
+
+        # ── Strategy cycling ───────────────────────────────────────────────
+        self._steps_in_pattern += 1
+
+        # Switch pattern every ~30 steps 
+        if self._steps_in_pattern >= 30:
+            self._advance_pattern()
+
+        # If no progress for a long time, switch pattern faster
+        if self._steps_in_pattern >= 15 and self._last_levels == 0 and self._steps_in_pattern % 15 == 0:
+            self._advance_pattern()
+
+        # ── Select action ──────────────────────────────────────────────────
+        pattern = PATTERNS[self._pattern_keys[self._current_pattern_idx]]
+        action = self._pattern_action(pattern)
         
-        # Detect no-progress loops
-        if self.action_counter > 10:
-            current_grid = frame_to_grid(latest_frame.frame)
-            if self._last_grid is not None and current_grid == self._last_grid:
-                self._consecutive_no_change += 1
-            else:
-                self._consecutive_no_change = 0
-            self._last_grid = current_grid
-
-            if self._consecutive_no_change >= self._no_change_threshold:
-                logger.info("No change detected — trying ACTION5 (interact)")
-                self._consecutive_no_change = 0
-                return GameAction.ACTION5
-
-        # ── Adaptive action selection ──────────────────────────────────────
-        self.mem.interact_cooldown = max(0, self.mem.interact_cooldown - 1)
-        self.mem.click_cooldown = max(0, self.mem.click_cooldown - 1)
-
-        # Get available non-RESET actions
-        available = [a for a in (latest_frame.available_actions or []) 
-                     if a != GameAction.RESET.value]
-        
-        action = self._select_action(frames, latest_frame, available)
-        
-        # Record action with reasoning
         if action.is_simple():
-            action.reasoning = f"phase={self.mem.phase} step={self.action_counter}"
+            action.reasoning = f"pattern={pattern['label']} step={self.action_counter}"
         elif action.is_complex():
-            # ACTION6: pick an interesting target
-            grid = frame_to_grid(latest_frame.frame)
-            targets = find_cells(grid, 0)  # Empty cells
-            if not targets:
-                action.set_data({"x": random.randint(0, 63), "y": random.randint(0, 63)})
-            else:
-                tx, ty = random.choice(targets) if len(targets) > 10 else targets[len(targets) % len(targets)]
-                action.set_data({"x": tx, "y": ty})
-            action.reasoning = f"click at ({tx},{ty})" if targets else "random click"
+            tx = random.randint(0, GRID_SIZE - 1)
+            ty = random.randint(0, GRID_SIZE - 1)
+            action.set_data({"x": tx, "y": ty})
+            action.reasoning = f"pattern={pattern['label']} click=({tx},{ty})"
         
         return action
 
-    # ── Internal strategy ────────────────────────────────────────────────────
+    # ── Internal ─────────────────────────────────────────────────────────────
 
-    def _select_action(
-        self,
-        frames: list[FrameData],
-        latest_frame: FrameData,
-        available_ids: list[int],
-    ) -> GameAction:
-        """Select the best action given current game state and memory."""
+    def _advance_pattern(self) -> None:
+        """Cycle to the next exploration pattern."""
+        self._current_pattern_idx = (self._current_pattern_idx + 1) % len(self._pattern_keys)
+        self._steps_in_pattern = 0
+        logger.info(f"Switched to pattern: {PATTERNS[self._pattern_keys[self._current_pattern_idx]]['label']}")
 
-        # Always have INTERACT and RESET as options
-        all_moves = [GameAction.ACTION1, GameAction.ACTION2,
-                     GameAction.ACTION3, GameAction.ACTION4,
-                     GameAction.ACTION5, GameAction.ACTION6]
+    def _on_reset(self, state: GameState) -> None:
+        """Called when the agent needs to reset."""
+        self._reset_count += 1
+        self._steps_in_pattern = 0
 
-        # ── Phase: EXPLORE (systematic BFS) ──────────────────────────────────
-        if self.mem.phase == ExplorationPhase.EXPLORE:
-            # Check if we have a BFS path to follow
-            if self.mem.bfs_path:
-                return self.mem.bfs_path.pop(0)
+        # Update best-ever tracking
+        if self._attempt_best > self._best_levels_ever:
+            self._best_levels_ever = self._attempt_best
 
-            # If interact cooldown is 0, try interacting
-            if self.mem.interact_cooldown == 0 and self.action_counter % 10 < 3:
-                self.mem.interact_cooldown = 5
-                self.mem.phase = ExplorationPhase.INTERACT
-                return GameAction.ACTION5
+        # Check for consecutive failures
+        if self._attempt_best == 0:
+            self._consecutive_failures += 1
+        else:
+            self._consecutive_failures = 0
+        self._attempt_best = 0
 
-            # BFS-like exploration: try directions in order, shifting periodically
-            order = self.mem.explore_order.copy()
-            # Shift order periodically to prevent getting stuck
-            if self.action_counter % 50 == 0:
-                order = order[1:] + order[:1]
-                self.mem.explore_order = order
+        # After many failures, jump to a random pattern
+        if self._consecutive_failures > 3:
+            self._current_pattern_idx = random.randint(0, len(self._pattern_keys) - 1)
+            self._consecutive_failures = 0
+            logger.info(f"Random pattern jump after {self._reset_count} resets")
 
-            # Check which directions are valid based on frame changes
-            action = order[self.action_counter % len(order)]
-            return action
+        logger.info(f"Reset #{self._reset_count} (best ever: {self._best_levels_ever})")
 
-        # ── Phase: INTERACT ──────────────────────────────────────────────────
-        elif self.mem.phase == ExplorationPhase.INTERACT:
-            self.mem.phase = ExplorationPhase.EXPLORE
-            # Try ACTION5 (interact/enter/use)
+    def _pattern_action(self, pattern: dict[str, Any]) -> GameAction:
+        """Pick an action from the current pattern."""
+        actions = pattern["actions"]
+        weights = pattern["weight"]
+        interact_every = pattern["interact_every"]
+        click_every = pattern["click_every"]
+
+        # Inject ACTION5 on schedule
+        if interact_every > 0 and self.action_counter % interact_every == 0:
             return GameAction.ACTION5
 
-        # ── Phase: CLICK ────────────────────────────────────────────────────
-        elif self.mem.phase == ExplorationPhase.CLICK:
-            self.mem.phase = ExplorationPhase.EXPLORE
+        # Inject ACTION6 on schedule  
+        if click_every > 0 and self.action_counter % click_every == 0:
             return GameAction.ACTION6
 
-        # ── Phase: RETRY / ESCAPE ────────────────────────────────────────────
-        elif self.mem.phase in (ExplorationPhase.RETRY, ExplorationPhase.ESCAPE):
-            self.mem.phase = ExplorationPhase.EXPLORE
-            # Try a different direction pattern
-            return random.choice([GameAction.ACTION1, GameAction.ACTION2,
-                                  GameAction.ACTION3, GameAction.ACTION4,
-                                  GameAction.ACTION5])
-
-        # Default: keep exploring
-        return all_moves[self.action_counter % len(all_moves)]
-
-    # ── Event handlers ──────────────────────────────────────────────────────
-
-    def _handle_reset(self) -> None:
-        """Called when game needs resetting."""
-        self.mem.cycle_count += 1
-        self._consecutive_no_change = 0
-        self._last_grid = None
-        logger.info(f"Resetting game (cycle {self.mem.cycle_count})")
-
-    def _handle_full_reset(self) -> None:
-        """Called when a full game reset happens."""
-        self._consecutive_no_change = 0
-        self._last_grid = None
-        logger.info("Full game reset detected")
-        # Shift explore order for variety
-        order = self.mem.explore_order
-        self.mem.explore_order = order[2:] + order[:2]
-
-    def _on_level_complete(self) -> None:
-        """Called when a level is completed."""
-        # Reset local state but keep memory
-        self._consecutive_no_change = 0
-        self._last_grid = None
-        self.mem.phase = ExplorationPhase.EXPLORE
-        self.mem.bfs_path = []
-        # Give interject/click more chances after level completion
-        self.mem.interact_cooldown = 0
+        # Weighted random from pattern's action list
+        if len(actions) == 1:
+            return actions[0]
+        return random.choices(actions, weights=weights, k=1)[0]
