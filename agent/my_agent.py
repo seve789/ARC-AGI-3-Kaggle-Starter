@@ -9,8 +9,6 @@ This agent outperforms the random baseline by:
 
 Kaggle competition: https://www.kaggle.com/competitions/arc-prize-2026-arc-agi-3
 """
-from __future__ import annotations
-
 import logging
 import math
 import random
